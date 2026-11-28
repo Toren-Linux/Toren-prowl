@@ -197,6 +197,10 @@ func (idx *Index) IndexWorkspace(ctx context.Context) (IndexResult, error) {
 				_ = rows.Close()
 				return res, err
 			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return res, err
+			}
 			_ = rows.Close()
 			return res, err
 		}

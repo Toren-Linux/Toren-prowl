@@ -193,10 +193,18 @@ func (idx *Index) IndexWorkspace(ctx context.Context) (IndexResult, error) {
 	for rows.Next() {
 		var p, h string
 		if err := rows.Scan(&p, &h); err != nil {
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return res, err
+			}
 			_ = rows.Close()
 			return res, err
 		}
 		existing[p] = h
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return res, err
 	}
 	_ = rows.Close()
 

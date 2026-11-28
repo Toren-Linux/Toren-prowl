@@ -10,8 +10,8 @@ jobs:
     name: Format, Vet, Lint, Race & Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
@@ -33,8 +33,8 @@ jobs:
       - name: Vet (CGO_ENABLED=0)
         run: CGO_ENABLED=0 go vet ./...
 
-      - name: SQL rows.Err analyzer (sqlrowserr)
-        run: go run golang.org/x/tools/go/analysis/passes/sqlrowserr/cmd/sqlrowserr@latest ./...
+      - name: Staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
 
       - name: Unit tests (CGO_ENABLED=0)
         run: CGO_ENABLED=0 go test -count=1 -v ./...

@@ -16,19 +16,19 @@ import (
 	"syscall"
 )
 
-const cliUsage = `prowl: secret-masked SQLite code index (CLI + MCP) & Zero-LLM smart router
+const cliUsage = `toren-prowl: secret-masked SQLite code index (CLI + MCP) & Zero-LLM smart router
 
 Usage:
-  prowl index  [--root .] [--db PATH]            Index workspace into SQLite (secrets masked)
-  prowl search [--root .] [--db PATH] <query>    Search cited code index
-  prowl stats  [--root .] [--db PATH]            Show index statistics
-  prowl mcp    [--root .] [--db PATH]            Serve cited index & router over MCP stdio
-  prowl serve  [--addr 127.0.0.1:4317]           Start localhost dashboard + OpenAI/Anthropic router
-  prowl route  <prompt>                          Dry-run 24 KiB Zero-LLM classifier & router
-  prowl wire   [tool | --installed | --all]      Register Prowl MCP into coding tools (Claude, OpenCode, Codex, Gemini, Cursor, Windsurf, Zed, Antigravity)
-  prowl unwire [tool]                            Remove Prowl MCP from coding tools
-  prowl status                                   Show detected coding tools & MCP wiring status
-  prowl setup                                    Print manual config snippets for MCP & router
+  toren-prowl index  [--root .] [--db PATH]            Index workspace into SQLite (secrets masked)
+  toren-prowl search [--root .] [--db PATH] <query>    Search cited code index
+  toren-prowl stats  [--root .] [--db PATH]            Show index statistics
+  toren-prowl mcp    [--root .] [--db PATH]            Serve cited index & router over MCP stdio
+  toren-prowl serve  [--addr 127.0.0.1:4317]           Start localhost dashboard + OpenAI/Anthropic router
+  toren-prowl route  <prompt>                          Dry-run 24 KiB Zero-LLM classifier & router
+  toren-prowl wire   [tool | --installed | --all]      Register MCP into coding tools (Claude, OpenCode, Codex, Gemini, Cursor, Windsurf, Zed, Antigravity)
+  toren-prowl unwire [tool]                            Remove MCP from coding tools
+  toren-prowl status                                   Show detected coding tools & MCP wiring status
+  toren-prowl setup                                    Print manual config snippets for MCP & router
 `
 
 // Run executes the prowl CLI subcommand.
@@ -294,20 +294,23 @@ func runRoute(args []string, stdout, stderr io.Writer) int {
 }
 
 func setupSnippets() string {
-	return `# 1. Start the Zero-LLM smart router (optional, for OpenCode / Codex / Claude Code):
-prowl serve --addr 127.0.0.1:4317
+	return `# 1. Auto-register MCP into all installed coding tools:
+toren-prowl wire --installed
 
-# 2. Point your coding agents at the router:
+# 2. Start the localhost dashboard & Zero-LLM smart router:
+toren-prowl serve --addr 127.0.0.1:4317
+
+# 3. Point your coding agents at the router:
 # Claude Code:
 export ANTHROPIC_BASE_URL="http://127.0.0.1:4317"
 # Codex / OpenAI-compatible CLI:
 export OPENAI_BASE_URL="http://127.0.0.1:4317/v1"
 
-# 3. MCP server entry (OpenCode ~/.config/opencode/opencode.json, Claude ~/.claude.json, Codex ~/.codex/config.toml):
+# 4. Manual MCP server entry:
 {
   "mcpServers": {
     "prowl": {
-      "command": "prowl",
+      "command": "toren-prowl",
       "args": ["mcp", "--root", "."]
     }
   }

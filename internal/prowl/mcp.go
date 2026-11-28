@@ -92,7 +92,7 @@ func (s *MCPServer) handle(ctx context.Context, req rpcRequest) rpcResponse {
 					"tools": map[string]any{},
 				},
 				"serverInfo": map[string]any{
-					"name":    "prowl",
+					"name":    "toren-prowl",
 					"version": "0.1.0",
 				},
 			},

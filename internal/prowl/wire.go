@@ -241,26 +241,26 @@ func prowlEntryForFormat(format string) map[string]any {
 	case "opencode-mcp":
 		return map[string]any{
 			"type":    "local",
-			"command": []string{"prowl", "mcp", "--root", "."},
+			"command": []string{"toren-prowl", "mcp", "--root", "."},
 			"enabled": true,
 		}
 	case "zed-context":
 		return map[string]any{
 			"source": "custom",
 			"command": map[string]any{
-				"path": "prowl",
+				"path": "toren-prowl",
 				"args": []string{"mcp", "--root", "."},
 			},
 		}
 	default:
 		return map[string]any{
-			"command": "prowl",
+			"command": "toren-prowl",
 			"args":    []string{"mcp", "--root", "."},
 		}
 	}
 }
 
-const codexBlock = "\n[mcp_servers.prowl]\ncommand = \"prowl\"\nargs = [\"mcp\", \"--root\", \".\"]\n"
+const codexBlock = "\n[mcp_servers.prowl]\ncommand = \"toren-prowl\"\nargs = [\"mcp\", \"--root\", \".\"]\n"
 
 func writeCodexTOML(path string, enable bool) error {
 	b, err := os.ReadFile(path)

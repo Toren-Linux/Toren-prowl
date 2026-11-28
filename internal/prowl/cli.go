@@ -23,9 +23,12 @@ Usage:
   prowl search [--root .] [--db PATH] <query>    Search cited code index
   prowl stats  [--root .] [--db PATH]            Show index statistics
   prowl mcp    [--root .] [--db PATH]            Serve cited index & router over MCP stdio
-  prowl serve  [--addr 127.0.0.1:4317]           Start OpenAI + Anthropic compatible router proxy
+  prowl serve  [--addr 127.0.0.1:4317]           Start localhost dashboard + OpenAI/Anthropic router
   prowl route  <prompt>                          Dry-run 24 KiB Zero-LLM classifier & router
-  prowl setup                                    Print config snippets for OpenCode, Codex, Claude Code, Gemini
+  prowl wire   [tool | --installed | --all]      Register Prowl MCP into coding tools (Claude, OpenCode, Codex, Gemini, Cursor, Windsurf, Zed, Antigravity)
+  prowl unwire [tool]                            Remove Prowl MCP from coding tools
+  prowl status                                   Show detected coding tools & MCP wiring status
+  prowl setup                                    Print manual config snippets for MCP & router
 `
 
 // Run executes the prowl CLI subcommand.
@@ -50,6 +53,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runServe(rest, stdout, stderr)
 	case "route":
 		return runRoute(rest, stdout, stderr)
+	case "wire":
+		return runWire(rest, stdout, stderr)
+	case "unwire":
+		return runUnwire(rest, stdout, stderr)
+	case "status":
+		return runStatus(stdout)
 	case "setup":
 		_, _ = fmt.Fprint(stdout, setupSnippets())
 		return 0
@@ -304,4 +313,48 @@ export OPENAI_BASE_URL="http://127.0.0.1:4317/v1"
   }
 }
 `
+}
+
+func runWire(args []string, stdout, stderr io.Writer) int {
+	target := ""
+	onlyInstalled := false
+	for _, a := range args {
+		switch a {
+		case "--installed":
+			onlyInstalled = true
+		case "--all":
+			onlyInstalled = false
+		default:
+			target = a
+		}
+	}
+	updated, err := WireTools(target, onlyInstalled)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "prowl wire: %v\n", err)
+		return 1
+	}
+	b, _ := json.MarshalIndent(updated, "", "  ")
+	_, _ = fmt.Fprintln(stdout, string(b))
+	return 0
+}
+
+func runUnwire(args []string, stdout, stderr io.Writer) int {
+	target := ""
+	if len(args) > 0 {
+		target = args[0]
+	}
+	updated, err := UnwireTools(target)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "prowl unwire: %v\n", err)
+		return 1
+	}
+	b, _ := json.MarshalIndent(updated, "", "  ")
+	_, _ = fmt.Fprintln(stdout, string(b))
+	return 0
+}
+
+func runStatus(stdout io.Writer) int {
+	b, _ := json.MarshalIndent(ToolStatus(), "", "  ")
+	_, _ = fmt.Fprintln(stdout, string(b))
+	return 0
 }

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Prowl — Localhost Dashboard</title>
+<style>
+  :root { color-scheme: dark; --bg:#0d1016; --card:#151a24; --border:#252c3b; --text:#e6ebf5; --muted:#93a0b8; --accent:#7c9cff; --ok:#4ade80; --warn:#fbbf24; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--text); padding:24px; max-width:1100px; margin-inline:auto; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:16px; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  h2 { font-size:15px; margin:0 0 12px; color:var(--accent); }
+  .stats { display:flex; gap:16px; flex-wrap:wrap; margin-bottom:12px; }
+  .stat { background:#0f131b; border:1px solid var(--border); border-radius:8px; padding:8px 12px; }
+  .stat b { display:block; font-size:18px; }
+  input, textarea, button { font:inherit; border-radius:8px; border:1px solid var(--border); background:#0f131b; color:var(--text); padding:8px 10px; }
+  input, textarea { width:100%; }
+  button { background:var(--accent); color:#0b0e14; font-weight:600; border:none; cursor:pointer; padding:8px 14px; }
+  .row { display:flex; gap:8px; margin-bottom:10px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
+  th { color:var(--muted); font-weight:500; }
+  pre { background:#0f131b; border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; max-height:240px; font-size:12px; }
+  .pill { padding:2px 8px; border-radius:999px; font-size:11px; background:#1e293b; color:var(--ok); }
+  .pill.cd { color:var(--warn); }
+</style>
+</head>
+<body>
+  <h1>Prowl</h1>
+  <p class="sub">Secret-Masked SQLite Code Index (MCP + CLI) &amp; Zero-LLM Smart Router</p>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Cited SQLite Code Index</h2>
+      <div class="stats" id="idx-stats">Loading...</div>
+      <div class="row">
+        <input id="search-q" placeholder="Search symbol or keyword (e.g. HandleAuth)" />
+        <button onclick="runSearch()">Search</button>
+      </div>
+      <pre id="search-out">Enter a query to inspect cited matches.</pre>
+    </div>
+
+    <div class="card">
+      <h2>Zero-LLM Classifier &amp; Router Tester (≤24 KiB)</h2>
+      <textarea id="route-prompt" rows="4" placeholder="Paste a user turn to test domain, effort, and model selection..."></textarea>
+      <div class="row" style="margin-top:8px;">
+        <button onclick="runRoute()">Test Route</button>
+      </div>
+      <pre id="route-out">Click "Test Route" to classify locally (0 ms network, $0).</pre>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Enabled Model Pool (Latency, Quotas, Cooldowns, Pricing, Benchmarks)</h2>
+    <table>
+      <thead>
+        <tr><th>Model</th><th>Provider</th><th>Tier</th><th>AA (Int/Code/Math)</th><th>Price $/1M</th><th>Latency EWMA</th><th>RPM / Day</th><th>Status</th></tr>
+      </thead>
+      <tbody id="pool-body"></tbody>
+    </table>
+  </div>
+
+<script>
+async function refresh() {
+  const res = await fetch('/api/status');
+  const data = await res.json();
+  const s = data.index;
+  document.getElementById('idx-stats').innerHTML = s
+    ? `<div class="stat"><span>Files</span><b>${s.files}</b></div>
+       <div class="stat"><span>Chunks</span><b>${s.chunks}</b></div>
+       <div class="stat"><span>Secrets Masked</span><b>${s.masked_secrets}</b></div>
+       <div class="stat"><span>Root</span><b>${s.root}</b></div>`
+    : '<span style="color:var(--muted)">No index attached (run <code>prowl serve --root .</code>)</span>';
+
+  document.getElementById('pool-body').innerHTML = (data.models || []).map(m => {
+    const b = m.benchmarks || {};
+    const status = !m.enabled ? '<span class="pill">disabled</span>'
+      : (m.cooldown_seconds > 0 ? `<span class="pill cd">cooldown ${m.cooldown_seconds}s</span>` : '<span class="pill">ready</span>');
+    return `<tr>
+      <td><b>${m.id}</b><br><small style="color:var(--muted)">${m.upstream_model}</small></td>
+      <td>${m.provider}</td>
+      <td>${m.tier || '-'}</td>
+      <td>${b.intelligence||'-'} / ${b.coding||'-'} / ${b.math||'-'}</td>
+      <td>$${m.input_price_per_1m} / $${m.output_price_per_1m}</td>
+      <td>${m.samples ? Math.round(m.latency_ewma_ms)+' ms' : '-'}</td>
+      <td>${m.rpm_used}/${m.max_rpm||'∞'} · ${m.day_count}/${m.max_daily_requests||'∞'}</td>
+      <td>${status}</td>
+    </tr>`;
+  }).join('');
+}
+async function runSearch() {
+  const q = document.getElementById('search-q').value;
+  const res = await fetch('/api/search?q=' + encodeURIComponent(q));
+  document.getElementById('search-out').textContent = await res.text();
+}
+async function runRoute() {
+  const prompt = document.getElementById('route-prompt').value;
+  const res = await fetch('/api/route', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({prompt}) });
+  document.getElementById('route-out').textContent = await res.text();
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

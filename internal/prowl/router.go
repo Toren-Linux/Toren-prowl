@@ -1,10 +1,14 @@
 package prowl
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,10 +22,10 @@ type ArtificialAnalysisScores struct {
 	Reasoning    float64 `json:"reasoning,omitempty"`
 }
 
-// ModelCandidate describes one enabled model in the user's routing pool.
+// ModelCandidate describes one model in the user's routing pool.
 type ModelCandidate struct {
 	ID               string                   `json:"id"`
-	Provider         string                   `json:"provider"` // openai | anthropic | openrouter | google | custom
+	Provider         string                   `json:"provider"` // openai | anthropic | openrouter | google | ollama | custom
 	BaseURL          string                   `json:"base_url"`
 	APIKeyEnv        string                   `json:"api_key_env,omitempty"`
 	APIKey           string                   `json:"api_key,omitempty"`
@@ -32,7 +36,17 @@ type ModelCandidate struct {
 	MaxRPM           int                      `json:"max_rpm,omitempty"`
 	MaxDailyRequests int                      `json:"max_daily_requests,omitempty"`
 	Tier             string                   `json:"tier,omitempty"` // fast | balanced | frontier
+	Discovered       bool                     `json:"discovered,omitempty"`
 	Benchmarks       ArtificialAnalysisScores `json:"benchmarks,omitempty"`
+}
+
+// RouterSettings holds user-controllable on/off switches for the router.
+type RouterSettings struct {
+	RouterEnabled      bool   `json:"router_enabled"`
+	PersistState       bool   `json:"persist_state"`
+	AutoDiscoverOllama bool   `json:"auto_discover_ollama"`
+	OllamaURL          string `json:"ollama_url"`
+	PinnedModel        string `json:"pinned_model"`
 }
 
 // RouteDecision explains which model was chosen and why.
@@ -45,21 +59,23 @@ type RouteDecision struct {
 }
 
 type modelRuntime struct {
-	latencyEWMA   float64
-	samples       int
-	failures      int
-	cooldownUntil time.Time
-	rpmTimes      []time.Time
-	dayKey        string
-	dayCount      int
+	LatencyEWMA   float64     `json:"latency_ewma_ms"`
+	Samples       int         `json:"samples"`
+	Failures      int         `json:"failures"`
+	CooldownUntil time.Time   `json:"cooldown_until,omitempty"`
+	DayKey        string      `json:"day_key,omitempty"`
+	DayCount      int         `json:"day_count"`
+	rpmTimes      []time.Time // in-memory sliding 1m window
 }
 
 // Router performs Zero-LLM pool routing using classification, live latency,
 // quotas, cooldowns, pricing, and optional Artificial Analysis scores.
 type Router struct {
-	mu      sync.Mutex
-	pool    []ModelCandidate
-	runtime map[string]*modelRuntime
+	mu        sync.Mutex
+	pool      []ModelCandidate
+	runtime   map[string]*modelRuntime
+	settings  RouterSettings
+	statePath string
 }
 
 // NewRouter creates a Router for the given model pool.
@@ -69,7 +85,157 @@ func NewRouter(pool []ModelCandidate) *Router {
 	return &Router{
 		pool:    copied,
 		runtime: map[string]*modelRuntime{},
+		settings: RouterSettings{
+			RouterEnabled:      true,
+			PersistState:       true,
+			AutoDiscoverOllama: true,
+			OllamaURL:          "http://127.0.0.1:11434",
+		},
 	}
+}
+
+// AttachStateFile loads persisted runtime state (if PersistState is enabled)
+// and persists future latency, quota, and cooldown updates to path.
+func (r *Router) AttachStateFile(path string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.statePath = path
+	if !r.settings.PersistState || path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var saved map[string]*modelRuntime
+	if err := json.Unmarshal(b, &saved); err != nil {
+		return err
+	}
+	for id, rt := range saved {
+		if rt != nil {
+			r.runtime[id] = rt
+		}
+	}
+	return nil
+}
+
+// Settings returns the current router control settings.
+func (r *Router) Settings() RouterSettings {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.settings
+}
+
+// UpdateSettings updates router control flags and persists state if enabled.
+func (r *Router) UpdateSettings(s RouterSettings) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s.OllamaURL == "" {
+		s.OllamaURL = r.settings.OllamaURL
+	}
+	r.settings = s
+	r.saveStateLocked()
+}
+
+// SetModelEnabled enables or disables a model in the pool.
+func (r *Router) SetModelEnabled(id string, enabled bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.pool {
+		if r.pool[i].ID == id {
+			r.pool[i].Enabled = enabled
+			return nil
+		}
+	}
+	return fmt.Errorf("model %q not found", id)
+}
+
+// ClearCooldown clears cooldown/failure state for id (or all models if id == "").
+func (r *Router) ClearCooldown(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if id == "" {
+		for _, rt := range r.runtime {
+			rt.CooldownUntil = time.Time{}
+			rt.Failures = 0
+		}
+		r.saveStateLocked()
+		return nil
+	}
+	rt, ok := r.runtime[id]
+	if !ok {
+		return nil
+	}
+	rt.CooldownUntil = time.Time{}
+	rt.Failures = 0
+	r.saveStateLocked()
+	return nil
+}
+
+// ResetStats clears latency, quota, and cooldown counters for id (or all if id == "").
+func (r *Router) ResetStats(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if id == "" {
+		r.runtime = map[string]*modelRuntime{}
+	} else {
+		delete(r.runtime, id)
+	}
+	r.saveStateLocked()
+	return nil
+}
+
+// UpsertDiscoveredModels adds newly discovered models (e.g., from Ollama)
+// without overwriting user-configured models or their enabled flags.
+func (r *Router) UpsertDiscoveredModels(models []ModelCandidate) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	existing := map[string]bool{}
+	for _, m := range r.pool {
+		existing[m.ID] = true
+	}
+	added := 0
+	for _, m := range models {
+		if existing[m.ID] {
+			continue
+		}
+		m.Discovered = true
+		r.pool = append(r.pool, m)
+		existing[m.ID] = true
+		added++
+	}
+	return added
+}
+
+// UpdateBenchmarks updates matching models' ArtificialAnalysisScores.
+func (r *Router) UpdateBenchmarks(scores map[string]ArtificialAnalysisScores) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	updated := 0
+	for i := range r.pool {
+		key1 := strings.ToLower(r.pool[i].UpstreamModel)
+		key2 := strings.ToLower(r.pool[i].ID)
+		if sc, ok := scores[key1]; ok {
+			r.pool[i].Benchmarks = sc
+			updated++
+		} else if sc, ok := scores[key2]; ok {
+			r.pool[i].Benchmarks = sc
+			updated++
+		}
+	}
+	return updated
+}
+
+// ExportPool returns a copy of the current model pool.
+func (r *Router) ExportPool() []ModelCandidate {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]ModelCandidate, len(r.pool))
+	copy(out, r.pool)
+	return out
 }
 
 // RouteTurn classifies the latest turn (capped at 24 KiB) and picks the best
@@ -97,18 +263,22 @@ func (r *Router) Select(now time.Time, cls Classification) (RouteDecision, []Mod
 			continue
 		}
 		rt := r.ensureRuntime(m.ID, dayKey)
-		if now.Before(rt.cooldownUntil) {
+		if now.Before(rt.CooldownUntil) {
 			continue
 		}
 		rt.pruneRPM(now)
 		if m.MaxRPM > 0 && len(rt.rpmTimes) >= m.MaxRPM {
 			continue
 		}
-		if m.MaxDailyRequests > 0 && rt.dayCount >= m.MaxDailyRequests {
+		if m.MaxDailyRequests > 0 && rt.DayCount >= m.MaxDailyRequests {
 			continue
 		}
 
 		sc, reason := scoreCandidate(m, rt, cls)
+		if r.settings.PinnedModel != "" && m.ID == r.settings.PinnedModel {
+			sc += 10000
+			reason = "pinned_model=" + m.ID
+		}
 		available = append(available, scored{cand: m, score: sc, reason: reason})
 	}
 
@@ -148,7 +318,8 @@ func (r *Router) RecordDispatch(modelID string, now time.Time) {
 	defer r.mu.Unlock()
 	rt := r.ensureRuntime(modelID, now.UTC().Format("2006-01-02"))
 	rt.rpmTimes = append(rt.rpmTimes, now)
-	rt.dayCount++
+	rt.DayCount++
+	r.saveStateLocked()
 }
 
 // RecordSuccess updates the EWMA latency and resets failure/cooldown state.
@@ -160,14 +331,15 @@ func (r *Router) RecordSuccess(modelID string, latency time.Duration) {
 	if ms < 1 {
 		ms = 1
 	}
-	if rt.samples == 0 {
-		rt.latencyEWMA = ms
+	if rt.Samples == 0 {
+		rt.LatencyEWMA = ms
 	} else {
-		rt.latencyEWMA = 0.7*rt.latencyEWMA + 0.3*ms
+		rt.LatencyEWMA = 0.7*rt.LatencyEWMA + 0.3*ms
 	}
-	rt.samples++
-	rt.failures = 0
-	rt.cooldownUntil = time.Time{}
+	rt.Samples++
+	rt.Failures = 0
+	rt.CooldownUntil = time.Time{}
+	r.saveStateLocked()
 }
 
 // RecordFailure puts a model into exponential cooldown on 429/5xx/transport errors.
@@ -175,30 +347,49 @@ func (r *Router) RecordFailure(modelID string, statusCode int, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rt := r.ensureRuntime(modelID, now.UTC().Format("2006-01-02"))
-	rt.failures++
+	rt.Failures++
 	backoff := 15 * time.Second
 	if statusCode == 429 {
 		backoff = 30 * time.Second
 	}
-	for i := 1; i < rt.failures && backoff < 5*time.Minute; i++ {
+	for i := 1; i < rt.Failures && backoff < 5*time.Minute; i++ {
 		backoff *= 2
 	}
 	if backoff > 5*time.Minute {
 		backoff = 5 * time.Minute
 	}
-	rt.cooldownUntil = now.Add(backoff)
+	rt.CooldownUntil = now.Add(backoff)
+	r.saveStateLocked()
+}
+
+func (r *Router) saveStateLocked() {
+	if !r.settings.PersistState || r.statePath == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(r.statePath), 0o755); err != nil {
+		return
+	}
+	b, err := json.MarshalIndent(r.runtime, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := r.statePath + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, r.statePath)
 }
 
 func (r *Router) ensureRuntime(id, dayKey string) *modelRuntime {
 	rt, ok := r.runtime[id]
 	if !ok {
-		rt = &modelRuntime{dayKey: dayKey}
+		rt = &modelRuntime{DayKey: dayKey}
 		r.runtime[id] = rt
 		return rt
 	}
-	if rt.dayKey != dayKey {
-		rt.dayKey = dayKey
-		rt.dayCount = 0
+	if rt.DayKey != dayKey {
+		rt.DayKey = dayKey
+		rt.DayCount = 0
 	}
 	return rt
 }
@@ -218,7 +409,6 @@ func (rt *modelRuntime) pruneRPM(now time.Time) {
 func scoreCandidate(m ModelCandidate, rt *modelRuntime, cls Classification) (float64, string) {
 	quality := benchmarkForDomain(m, cls.Domain)
 
-	// Effort determines how much we weight quality vs price/latency.
 	qualityWeight, priceWeight, latencyWeight := 0.8, 1.5, 0.015
 	switch cls.Effort {
 	case EffortHigh:
@@ -231,8 +421,8 @@ func scoreCandidate(m ModelCandidate, rt *modelRuntime, cls Classification) (flo
 	pricePenalty := blendedPrice * priceWeight
 
 	latencyPenalty := 0.0
-	if rt.samples > 0 {
-		latencyPenalty = (rt.latencyEWMA / 100.0) * (latencyWeight * 100.0)
+	if rt.Samples > 0 {
+		latencyPenalty = (rt.LatencyEWMA / 100.0) * (latencyWeight * 100.0)
 	}
 
 	quotaBonus := 0.0

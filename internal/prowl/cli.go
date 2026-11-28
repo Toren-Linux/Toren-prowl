@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const cliUsage = `toren-prowl: secret-masked SQLite code index (CLI + MCP) & Zero-LLM smart router
@@ -25,6 +26,7 @@ Usage:
   toren-prowl mcp    [--root .] [--db PATH]            Serve cited index & router over MCP stdio
   toren-prowl serve  [--addr 127.0.0.1:4317]           Start localhost dashboard + OpenAI/Anthropic router
   toren-prowl route  <prompt>                          Dry-run 24 KiB Zero-LLM classifier & router
+  toren-prowl discover [--ollama URL]                  Discover local Ollama models
   toren-prowl wire   [tool | --installed | --all]      Register MCP into coding tools (Claude, OpenCode, Codex, Gemini, Cursor, Windsurf, Zed, Antigravity)
   toren-prowl unwire [tool]                            Remove MCP from coding tools
   toren-prowl status                                   Show detected coding tools & MCP wiring status
@@ -53,6 +55,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runServe(rest, stdout, stderr)
 	case "route":
 		return runRoute(rest, stdout, stderr)
+	case "discover":
+		return runDiscover(rest, stdout, stderr)
 	case "wire":
 		return runWire(rest, stdout, stderr)
 	case "unwire":
@@ -112,11 +116,64 @@ func loadConfig(path string) Config {
 		if loaded.DBPath != "" {
 			cfg.DBPath = loaded.DBPath
 		}
+		if loaded.StatePath != "" {
+			cfg.StatePath = loaded.StatePath
+		}
+		if loaded.RouterEnabled != nil {
+			cfg.RouterEnabled = loaded.RouterEnabled
+		}
+		if loaded.PersistState != nil {
+			cfg.PersistState = loaded.PersistState
+		}
+		if loaded.AutoDiscoverOllama != nil {
+			cfg.AutoDiscoverOllama = loaded.AutoDiscoverOllama
+		}
+		if loaded.OllamaURL != "" {
+			cfg.OllamaURL = loaded.OllamaURL
+		}
+		if loaded.PinnedModel != "" {
+			cfg.PinnedModel = loaded.PinnedModel
+		}
+		if loaded.ArtificialAnalysisURL != "" {
+			cfg.ArtificialAnalysisURL = loaded.ArtificialAnalysisURL
+		}
 		if len(loaded.Models) > 0 {
 			cfg.Models = loaded.Models
 		}
 	}
 	return cfg
+}
+
+func defaultStatePath() string {
+	cacheDir, err := os.UserCacheDir()
+	if err != nil || cacheDir == "" {
+		cacheDir = filepath.Join(os.TempDir(), "prowl-cache")
+	}
+	return filepath.Join(cacheDir, "prowl", "router_state.json")
+}
+
+func newConfiguredRouter(cfg Config) *Router {
+	r := NewRouter(cfg.Models)
+	r.UpdateSettings(RouterSettings{
+		RouterEnabled:      boolOrDefault(cfg.RouterEnabled, true),
+		PersistState:       boolOrDefault(cfg.PersistState, true),
+		AutoDiscoverOllama: boolOrDefault(cfg.AutoDiscoverOllama, true),
+		OllamaURL:          cfg.OllamaURL,
+		PinnedModel:        cfg.PinnedModel,
+	})
+	statePath := cfg.StatePath
+	if statePath == "" {
+		statePath = defaultStatePath()
+	}
+	_ = r.AttachStateFile(statePath)
+	if boolOrDefault(cfg.AutoDiscoverOllama, true) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if models, err := DiscoverOllama(ctx, cfg.OllamaURL); err == nil {
+			r.UpsertDiscoveredModels(models)
+		}
+		cancel()
+	}
+	return r
 }
 
 func runIndex(args []string, stdout, stderr io.Writer) int {
@@ -254,7 +311,9 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	if *addr != "" {
 		cfg.ListenAddr = *addr
 	}
-	proxy := NewProxyServer(NewRouter(cfg.Models))
+	router := newConfiguredRouter(cfg)
+	proxy := NewProxyServer(router)
+	proxy.SetConfigPath(*cfgPath, cfg.ArtificialAnalysisURL)
 	if *dbPath == "" {
 		*dbPath = defaultDBPath(*root)
 	}
@@ -262,7 +321,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		defer func() { _ = idx.Close() }()
 		proxy.SetIndex(idx)
 	}
-	_, _ = fmt.Fprintf(stdout, "prowl dashboard & router listening on http://%s\n", cfg.ListenAddr)
+	_, _ = fmt.Fprintf(stdout, "toren-prowl dashboard & router listening on http://%s\n", cfg.ListenAddr)
 	if err := http.ListenAndServe(cfg.ListenAddr, proxy.Handler()); err != nil {
 		_, _ = fmt.Fprintf(stderr, "prowl serve: %v\n", err)
 		return 1
@@ -358,6 +417,25 @@ func runUnwire(args []string, stdout, stderr io.Writer) int {
 
 func runStatus(stdout io.Writer) int {
 	b, _ := json.MarshalIndent(ToolStatus(), "", "  ")
+	_, _ = fmt.Fprintln(stdout, string(b))
+	return 0
+}
+
+func runDiscover(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("discover", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	ollamaURL := fs.String("ollama", "http://127.0.0.1:11434", "Ollama base URL")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	models, err := DiscoverOllama(ctx, *ollamaURL)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "toren-prowl discover: %v\n", err)
+		return 1
+	}
+	b, _ := json.MarshalIndent(models, "", "  ")
 	_, _ = fmt.Fprintln(stdout, string(b))
 	return 0
 }

@@ -12,15 +12,35 @@ import (
 
 // Config configures Prowl's index, MCP server, and Zero-LLM HTTP router.
 type Config struct {
-	ListenAddr string           `json:"listen_addr"`
-	DBPath     string           `json:"db_path"`
-	Models     []ModelCandidate `json:"models"`
+	ListenAddr            string           `json:"listen_addr"`
+	DBPath                string           `json:"db_path,omitempty"`
+	StatePath             string           `json:"state_path,omitempty"`
+	RouterEnabled         *bool            `json:"router_enabled,omitempty"`
+	PersistState          *bool            `json:"persist_state,omitempty"`
+	AutoDiscoverOllama    *bool            `json:"auto_discover_ollama,omitempty"`
+	OllamaURL             string           `json:"ollama_url,omitempty"`
+	PinnedModel           string           `json:"pinned_model,omitempty"`
+	ArtificialAnalysisURL string           `json:"artificial_analysis_url,omitempty"`
+	Models                []ModelCandidate `json:"models"`
 }
+
+func boolOrDefault(v *bool, def bool) bool {
+	if v == nil {
+		return def
+	}
+	return *v
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 // DefaultConfig returns a starter configuration compatible with OpenCode, Codex, and Claude Code.
 func DefaultConfig() Config {
 	return Config{
-		ListenAddr: "127.0.0.1:4317",
+		ListenAddr:         "127.0.0.1:4317",
+		RouterEnabled:      boolPtr(true),
+		PersistState:       boolPtr(true),
+		AutoDiscoverOllama: boolPtr(true),
+		OllamaURL:          "http://127.0.0.1:11434",
 		Models: []ModelCandidate{
 			{
 				ID:               "openai-mini",
@@ -53,9 +73,11 @@ func DefaultConfig() Config {
 // ProxyServer exposes OpenAI (/v1/chat/completions, /v1/responses, /v1/models),
 // Anthropic (/v1/messages), and the localhost dashboard (/) backed by Prowl's Zero-LLM Router.
 type ProxyServer struct {
-	router *Router
-	idx    *Index
-	client *http.Client
+	router  *Router
+	idx     *Index
+	cfgPath string
+	aaURL   string
+	client  *http.Client
 }
 
 // NewProxyServer creates a ProxyServer for the given Router.
@@ -71,6 +93,12 @@ func (p *ProxyServer) SetIndex(idx *Index) {
 	p.idx = idx
 }
 
+// SetConfigPath sets the config.json path used by SaveConfig in the dashboard.
+func (p *ProxyServer) SetConfigPath(path, aaURL string) {
+	p.cfgPath = path
+	p.aaURL = aaURL
+}
+
 // Handler returns the HTTP handler for OpenCode, Codex, Claude Code, and the dashboard.
 func (p *ProxyServer) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -78,6 +106,13 @@ func (p *ProxyServer) Handler() http.Handler {
 	mux.HandleFunc("/api/status", p.handleAPIStatus)
 	mux.HandleFunc("/api/search", p.handleAPISearch)
 	mux.HandleFunc("/api/route", p.handleAPIRoute)
+	mux.HandleFunc("/api/router/settings", p.handleAPISettings)
+	mux.HandleFunc("/api/models/toggle", p.handleAPIModelToggle)
+	mux.HandleFunc("/api/models/cooldown/clear", p.handleAPIClearCooldown)
+	mux.HandleFunc("/api/models/reset", p.handleAPIResetStats)
+	mux.HandleFunc("/api/discover/ollama", p.handleAPIDiscoverOllama)
+	mux.HandleFunc("/api/benchmarks/sync", p.handleAPISyncBenchmarks)
+	mux.HandleFunc("/api/config/save", p.handleAPISaveConfig)
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true,"service":"prowl-router"}`))
@@ -128,11 +163,31 @@ func (p *ProxyServer) handleForward(endpointKind, suffix string) http.HandlerFun
 			return
 		}
 
-		latestTurn := extractLatestTurn(payload)
-		decision, ordered, err := p.router.RouteTurn(latestTurn)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
+		settings := p.router.Settings()
+		var decision RouteDecision
+		var ordered []ModelCandidate
+		if !settings.RouterEnabled {
+			reqModel, _ := payload["model"].(string)
+			for _, m := range p.router.ExportPool() {
+				if m.Enabled && (reqModel == "" || m.ID == reqModel || m.UpstreamModel == reqModel) {
+					ordered = append(ordered, m)
+				}
+			}
+			if len(ordered) == 0 {
+				ordered = filterByEndpoint(p.router.ExportPool(), endpointKind)
+			}
+			if len(ordered) == 0 {
+				http.Error(w, "prowl router disabled and no matching enabled model in pool", http.StatusServiceUnavailable)
+				return
+			}
+			decision = RouteDecision{Selected: ordered[0], Reason: "router_disabled_passthrough"}
+		} else {
+			latestTurn := extractLatestTurn(payload)
+			decision, ordered, err = p.router.RouteTurn(latestTurn)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
 		}
 
 		// Filter to candidates matching the requested wire protocol when possible,

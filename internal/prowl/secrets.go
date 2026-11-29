@@ -97,10 +97,54 @@ func MaskSecrets(s string) (string, MaskReport) {
 			return maskToken(pat.vendor, match)
 		})
 	}
+	// Then values that are secret by where they sit rather than by their shape:
+	// a password, token or key given a value, and the password in a URL.
+	for _, gp := range genericPatterns {
+		out = gp.re.ReplaceAllStringFunc(out, func(match string) string {
+			loc := gp.re.FindStringSubmatchIndex(match)
+			if loc == nil || loc[2*gp.group] < 0 {
+				return match
+			}
+			start, end := loc[2*gp.group], loc[2*gp.group+1]
+			value := match[start:end]
+			if strings.Contains(value, "REDACTED") || looksLikeCode(value) {
+				return match
+			}
+			report.Total++
+			report.Vendors[gp.vendor]++
+			return match[:start] + "[REDACTED:" + gp.vendor + "]" + match[end:]
+		})
+	}
 	if len(report.Vendors) == 0 {
 		report.Vendors = nil
 	}
 	return out, report
+}
+
+type genericPattern struct {
+	vendor string
+	re     *regexp.Regexp
+	group  int // the submatch that is the secret value
+}
+
+const secretName = `(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token)`
+
+var genericPatterns = []genericPattern{
+	// key = "value" / key: 'value' / "key": "value" in code, YAML, JSON, TOML
+	{vendor: "assignment", group: 1, re: regexp.MustCompile(
+		`(?i)[\w.-]*` + secretName + `["']?\s*[:=]\s*["']([^"'\s]{8,})["']`)},
+	// KEY=value lines of .env files and shell scripts
+	{vendor: "assignment", group: 1, re: regexp.MustCompile(
+		`(?im)^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*` + strings.ToUpper(secretName) + `[ \t]*=[ \t]*([^\s"'#$]{8,})`)},
+	// scheme://user:password@host
+	{vendor: "url_password", group: 1, re: regexp.MustCompile(
+		`\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]+:([^\s@/]{3,})@`)},
+}
+
+// looksLikeCode keeps a value that is a reference rather than a secret: a call,
+// a variable, a template placeholder.
+func looksLikeCode(v string) bool {
+	return strings.ContainsAny(v, "(){}<>$") || strings.HasPrefix(v, "os.") || strings.HasPrefix(v, "process.env")
 }
 
 func maskToken(vendor, tok string) string {

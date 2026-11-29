@@ -9,15 +9,15 @@ import (
 	"strings"
 )
 
-// MCPServer serves Prowl's cited SQLite code index (and optional router) over MCP stdio.
+// MCPServer serves workspace search over MCP stdio. The coding tool starts it
+// and stops it; nothing runs or listens when no tool is using it.
 type MCPServer struct {
-	idx    *Index
-	router *Router
+	ws *Workspace
 }
 
-// NewMCPServer constructs an MCP stdio server backed by idx and optional router.
-func NewMCPServer(idx *Index, router *Router) *MCPServer {
-	return &MCPServer{idx: idx, router: router}
+// NewMCPServer constructs an MCP stdio server for one workspace.
+func NewMCPServer(ws *Workspace) *MCPServer {
+	return &MCPServer{ws: ws}
 }
 
 type rpcRequest struct {
@@ -93,7 +93,7 @@ func (s *MCPServer) handle(ctx context.Context, req rpcRequest) rpcResponse {
 				},
 				"serverInfo": map[string]any{
 					"name":    "toren-prowl",
-					"version": "0.1.0",
+					"version": Version,
 				},
 			},
 		}
@@ -134,81 +134,76 @@ func (s *MCPServer) handle(ctx context.Context, req rpcRequest) rpcResponse {
 }
 
 func (s *MCPServer) tools() []mcpTool {
-	tools := []mcpTool{
+	return []mcpTool{
 		{
-			Name:        "prowl_search",
-			Description: "Search the secret-masked SQLite code index and return cited file:line-range matches.",
+			Name: "prowl_search",
+			Description: "Search the project's files for text (or a regular expression) and return matching lines " +
+				"cited as path:line, with secrets masked. Matches any case unless the query has a capital letter.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string", "description": "Search keywords or symbol name"},
-					"limit": map[string]any{"type": "integer", "description": "Max results (default 10, max 50)"},
+					"query": map[string]any{"type": "string", "description": "Text to find"},
+					"regex": map[string]any{"type": "boolean", "description": "Treat the query as a regular expression"},
+					"glob":  map[string]any{"type": "string", "description": "Only files matching this glob, e.g. *.go"},
+					"limit": map[string]any{"type": "integer", "description": "Max results (default 30, max 200)"},
 				},
 				"required": []string{"query"},
 			},
 		},
 		{
 			Name:        "prowl_read",
-			Description: "Read a cited line range from a workspace file with automatic secret masking.",
+			Description: "Read a line range of a project file (at most 400 lines), numbered, with secrets masked.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":       map[string]any{"type": "string", "description": "Workspace-relative file path"},
+					"path":       map[string]any{"type": "string", "description": "Project-relative file path"},
 					"start_line": map[string]any{"type": "integer", "description": "1-based start line"},
-					"end_line":   map[string]any{"type": "integer", "description": "1-based end line (0 for EOF)"},
+					"end_line":   map[string]any{"type": "integer", "description": "1-based end line (0 for the end)"},
 				},
 				"required": []string{"path"},
 			},
 		},
 		{
-			Name:        "prowl_index",
-			Description: "Incrementally index the workspace into SQLite, masking unambiguous vendor secrets before write.",
-			InputSchema: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{},
-			},
-		},
-		{
-			Name:        "prowl_stats",
-			Description: "Return counts of indexed files, chunks, and masked secrets.",
-			InputSchema: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{},
-			},
-		},
-	}
-	if s.router != nil {
-		tools = append(tools, mcpTool{
-			Name:        "prowl_route",
-			Description: "Run the bounded 24 KiB Zero-LLM classifier and return the selected model from the active pool.",
+			Name:        "prowl_files",
+			Description: "List the project's files (skipping .gitignored, hidden and generated ones), optionally matching a glob.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"prompt": map[string]any{"type": "string", "description": "Latest user turn"},
+					"glob":  map[string]any{"type": "string", "description": "e.g. *.qml"},
+					"limit": map[string]any{"type": "integer", "description": "Max files (default 200, max 1000)"},
 				},
-				"required": []string{"prompt"},
 			},
-		})
+		},
 	}
-	return tools
 }
 
 func (s *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool) {
+	if len(rawArgs) == 0 {
+		rawArgs = json.RawMessage("{}")
+	}
 	switch name {
 	case "prowl_search":
 		var args struct {
 			Query string `json:"query"`
+			Regex bool   `json:"regex"`
+			Glob  string `json:"glob"`
 			Limit int    `json:"limit"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return err.Error(), true
 		}
-		hits, err := s.idx.Search(ctx, args.Query, args.Limit)
+		hits, err := s.ws.Search(ctx, SearchOptions{Query: args.Query, Regex: args.Regex, Glob: args.Glob, Limit: args.Limit})
 		if err != nil {
 			return err.Error(), true
 		}
-		b, _ := json.MarshalIndent(hits, "", "  ")
-		return string(b), false
+		if len(hits) == 0 {
+			return "no matches", false
+		}
+		var b strings.Builder
+		for _, h := range hits {
+			fmt.Fprintf(&b, "%s:%d: %s\n", h.Path, h.Line, h.Text)
+		}
+		return b.String(), false
 
 	case "prowl_read":
 		var args struct {
@@ -219,44 +214,25 @@ func (s *MCPServer) callTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return err.Error(), true
 		}
-		txt, err := s.idx.ReadRange(args.Path, args.StartLine, args.EndLine)
+		txt, err := s.ws.ReadRange(args.Path, args.StartLine, args.EndLine)
 		if err != nil {
 			return err.Error(), true
 		}
 		return txt, false
 
-	case "prowl_index":
-		res, err := s.idx.IndexWorkspace(ctx)
-		if err != nil {
-			return err.Error(), true
-		}
-		b, _ := json.MarshalIndent(res, "", "  ")
-		return string(b), false
-
-	case "prowl_stats":
-		st, err := s.idx.Stats(ctx)
-		if err != nil {
-			return err.Error(), true
-		}
-		b, _ := json.MarshalIndent(st, "", "  ")
-		return string(b), false
-
-	case "prowl_route":
-		if s.router == nil {
-			return "router not configured", true
-		}
+	case "prowl_files":
 		var args struct {
-			Prompt string `json:"prompt"`
+			Glob  string `json:"glob"`
+			Limit int    `json:"limit"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return err.Error(), true
 		}
-		dec, _, err := s.router.RouteTurn(args.Prompt)
+		files, err := s.ws.Files(ctx, args.Glob, args.Limit)
 		if err != nil {
 			return err.Error(), true
 		}
-		b, _ := json.MarshalIndent(dec, "", "  ")
-		return string(b), false
+		return strings.Join(files, "\n"), false
 
 	default:
 		return fmt.Sprintf("unknown tool: %s", name), true

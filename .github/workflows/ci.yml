@@ -47,21 +47,14 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o toren-prowl-amd64 ./cmd/toren-prowl
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o toren-prowl-arm64 ./cmd/toren-prowl
 
-      - name: CLI & localhost dashboard smoke test
+      - name: CLI and MCP smoke test
         run: |
           ./toren-prowl-amd64 --help >/dev/null
-          ./toren-prowl-amd64 index --root . --db /tmp/ci-prowl.db
-          ./toren-prowl-amd64 stats --root . --db /tmp/ci-prowl.db
-          ./toren-prowl-amd64 search --root . --db /tmp/ci-prowl.db MaskSecrets
-          ./toren-prowl-amd64 route "refactor func main in go"
+          ./toren-prowl-amd64 version
+          ./toren-prowl-amd64 search --root . MaskSecrets | grep "secrets.go:" >/dev/null
+          ./toren-prowl-amd64 read --root . internal/prowl/secrets.go 1 5 | grep "^1: package prowl" >/dev/null
+          ./toren-prowl-amd64 files --root . --glob '*.go' | grep "workspace.go" >/dev/null
           ./toren-prowl-amd64 status >/dev/null
-          ./toren-prowl-amd64 setup >/dev/null
-          ./toren-prowl-amd64 serve --addr 127.0.0.1:4398 --root . --db /tmp/ci-prowl.db >/tmp/serve.log 2>&1 &
-          PID=$!
-          trap 'kill $PID 2>/dev/null || true' EXIT
-          sleep 0.5
-          curl -fsS http://127.0.0.1:4398/ | grep -q "toren-prowl"
-          curl -fsS http://127.0.0.1:4398/healthz | grep -q '"ok":true'
-          curl -fsS http://127.0.0.1:4398/api/status | grep -q '"chunks"'
-          curl -fsS "http://127.0.0.1:4398/api/search?q=MaskSecrets" | grep -q "secrets.go"
-          curl -fsS -X POST http://127.0.0.1:4398/api/route -H "Content-Type: application/json" -d '{"prompt":"prove that sum of i"}' | grep -q '"math"'
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"prowl_search","arguments":{"query":"MaskSecrets"}}}' \
+            | ./toren-prowl-amd64 mcp --root . | grep "secrets.go:" >/dev/null

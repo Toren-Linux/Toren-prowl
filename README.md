@@ -1,7 +1,7 @@
 # toren-prowl
 
 **`toren-prowl`** lets AI coding tools search and read your project without
-seeing your secrets. It is one small static binary (about 3 MB, pure Go, no
+seeing your secrets. It is one small static binary (about 3 MB, pure Rust, no system
 dependencies) for **Toren Linux** and any Linux or macOS machine.
 
 - **Nothing runs in the background.** A coding tool starts `toren-prowl mcp`
@@ -75,6 +75,6 @@ searched) or a secret store.
 ## Building
 
 ```sh
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o toren-prowl ./cmd/toren-prowl
-go test ./...
+cargo build --release --locked
+cargo test --locked
 ```

@@ -7,54 +7,32 @@ on:
 
 jobs:
   checks:
-    name: Format, Vet, Lint, Race & Build
+    name: Format, Test & Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
+          components: rustfmt
 
-      - name: Check gofmt
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "::error::Unformatted files:"
-            printf '%s\n' "$unformatted"
-            exit 1
-          fi
+      - name: Check formatting
+        run: cargo fmt --check
 
-      - name: Verify go.mod / go.sum
-        run: |
-          go mod verify
-          go mod tidy
-          git diff --exit-code go.mod go.sum
+      - name: Unit tests
+        run: cargo test --locked
 
-      - name: Vet (CGO_ENABLED=0)
-        run: CGO_ENABLED=0 go vet ./...
-
-      - name: Staticcheck
-        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
-
-      - name: Unit tests (CGO_ENABLED=0)
-        run: CGO_ENABLED=0 go test -count=1 -v ./...
-
-      - name: Unit tests (-race)
-        run: go test -race -count=1 ./...
-
-      - name: Build static binaries (amd64 + arm64)
-        run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o toren-prowl-amd64 ./cmd/toren-prowl
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o toren-prowl-arm64 ./cmd/toren-prowl
+      - name: Build release binary
+        run: cargo build --release --locked
 
       - name: CLI and MCP smoke test
         run: |
-          ./toren-prowl-amd64 --help >/dev/null
-          ./toren-prowl-amd64 version
-          ./toren-prowl-amd64 search --root . MaskSecrets | grep "secrets.go:" >/dev/null
-          ./toren-prowl-amd64 read --root . internal/prowl/secrets.go 1 5 | grep "^1: package prowl" >/dev/null
-          ./toren-prowl-amd64 files --root . --glob '*.go' | grep "workspace.go" >/dev/null
-          ./toren-prowl-amd64 status >/dev/null
+          PROWL=target/release/toren-prowl
+          $PROWL --help >/dev/null
+          $PROWL version
+          $PROWL search --root . MaskSecrets | grep "secrets.rs:" >/dev/null
+          $PROWL read --root . src/secrets.rs 1 5 | grep "^1: " >/dev/null
+          $PROWL files --root . --glob '*.rs' | grep "workspace.rs" >/dev/null
+          $PROWL status >/dev/null
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"prowl_search","arguments":{"query":"MaskSecrets"}}}' \
-            | ./toren-prowl-amd64 mcp --root . | grep "secrets.go:" >/dev/null
+            | $PROWL mcp --root . | grep "secrets.rs:" >/dev/null

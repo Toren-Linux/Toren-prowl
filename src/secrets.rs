@@ -22,7 +22,9 @@ fn secret_patterns() -> &'static [SecretPattern] {
         vec![
             pat(
                 "private_key",
-                r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
+                // up to its END line, or the key lines that follow when that is missing;
+                // code that only names the two markers is not a key
+                r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----(?:(?:[^(){};<>]|\((?:GNU|MingW)[^)]*\))*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----|(?:(?:\s|\\[nr])+[A-Za-z0-9+/=]{16,})+)",
                 true,
             ),
             pat(
@@ -79,6 +81,11 @@ fn secret_patterns() -> &'static [SecretPattern] {
                 r"(?-u:\b)pypi-AgEI[A-Za-z0-9_-]{30,}(?-u:\b)",
                 false,
             ),
+            pat(
+                "jwt",
+                r"(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+                false,
+            ),
         ]
     })
 }
@@ -106,7 +113,9 @@ pub fn mask_secrets(s: &str) -> (String, MaskReport) {
             report.total += 1;
             *report.vendors.entry(vendor.to_string()).or_insert(0) += 1;
             if pem {
-                format!("[REDACTED:{}]", vendor)
+                // Keep the line breaks, so the lines after a key keep their numbers.
+                let breaks = matched.matches('\n').count();
+                format!("[REDACTED:{}]{}", vendor, "\n".repeat(breaks))
             } else {
                 mask_token(vendor, matched)
             }
@@ -117,18 +126,18 @@ pub fn mask_secrets(s: &str) -> (String, MaskReport) {
     // a password, token or key given a value, and the password in a URL.
     for gp in generic_patterns() {
         let vendor = gp.vendor;
-        let group = gp.group;
         let replaced = gp.re.replace_all(&out, |caps: &Captures<'_>| {
             let whole = match caps.get(0) {
                 Some(m) => m,
                 None => return String::new(),
             };
-            let value_match = match caps.get(group) {
+            // A pattern may offer the value in more than one spelling.
+            let value_match = match caps.iter().skip(1).flatten().next() {
                 Some(m) => m,
                 None => return whole.as_str().to_string(),
             };
             let value = value_match.as_str();
-            if value.contains("REDACTED") || looks_like_code(value) {
+            if value.contains("REDACTED") || looks_like_code(value, gp.place) {
                 return whole.as_str().to_string();
             }
             let start = value_match.start() - whole.start();
@@ -145,58 +154,162 @@ pub fn mask_secrets(s: &str) -> (String, MaskReport) {
 
 struct GenericPattern {
     vendor: &'static str,
+    /// Its groups are the spellings of the value; the one that matched is masked.
     re: Regex,
-    group: usize,
+    place: Place,
 }
 
-const SECRET_NAME: &str = r"(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token)";
+/// Where a value stands, which decides how readily it is taken for code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// In quotes.
+    Quoted,
+    /// `KEY=value` with no spaces: settings, not code.
+    Env,
+    /// Without quotes after `=` or `:`, where types and variables show up too.
+    Bare,
+    /// Where code is the usual thing (`self.token = value`, `f(token=value)`): a plain
+    /// name with no digit in it counts as code too.
+    Loose,
+}
 
-const SECRET_NAME_UPPER: &str = r"(?:PASSWORD|PASSWD|PWD|SECRET|TOKEN|API[_-]?KEY|APIKEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET|AUTH[_-]?TOKEN)";
+/// How the name of a secret ends, in any case. `pass` needs something before it, or
+/// "bypass" and "compass" would count.
+const SECRET_NAME: &str = r"(?:password|passwd|passphrase|[_.-]pass|pwd|secret|token|apikey|(?:api|access|private|secret|encryption|signing|master)[_-]?key)(?:_base|_?[0-9]{1,2})?";
 
 fn generic_patterns() -> &'static [GenericPattern] {
     static PATTERNS: OnceLock<Vec<GenericPattern>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
+        let pat = |vendor, place, pattern: &str| GenericPattern {
+            vendor,
+            place,
+            re: Regex::new(
+                &pattern
+                    .replace("NAME_UPPER", &SECRET_NAME.to_uppercase())
+                    .replace("NAME", SECRET_NAME),
+            )
+            .expect("valid generic pattern"),
+        };
         vec![
-            // key = "value" / key: 'value' / "key": "value" in code, YAML, JSON, TOML
-            GenericPattern {
-                vendor: "assignment",
-                group: 1,
-                re: Regex::new(&format!(
-                    r#"(?i)[0-9A-Za-z_.-]*{}["']?[ \t\n\f\r]*[:=][ \t\n\f\r]*["']([^"' \t\n\f\r]{{8,}})["']"#,
-                    SECRET_NAME
-                ))
-                .expect("valid assignment pattern"),
-            },
+            // key = "value" / key: 'value' / "key": "value" in code, YAML, JSON, TOML,
+            // with a type (key: &str = "value") or a subscript (env["key"] = "value")
+            pat(
+                "assignment",
+                Place::Quoted,
+                r#"(?i)[0-9A-Z_.-]*NAME\\?["']?\]?(?:[ \t]*:[ \t]*[&A-Z][\w.<>\[\]|&' ]{0,40})?[ \t\n\f\r]*(?::=|=>|[:=])[ \t\n\f\r]*[brfu]?\\?(?:"([^" \t\n\f\r]{8,}?)\\?"|'([^' \t\n\f\r]{8,}?)\\?')"#,
+            ),
+            // define('KEY', 'value') in PHP, where the value may hold spaces
+            pat(
+                "assignment",
+                Place::Quoted,
+                r#"(?i)define\([ \t]*["'][A-Z0-9_]*(?:NAME|_key|_salt)["'][ \t]*,[ \t]*(?:'([^'\n]{8,})'|"([^"\n]{8,})")"#,
+            ),
+            // <password>value</password>
+            pat(
+                "assignment",
+                Place::Quoted,
+                r"(?i)<[\w.:-]*NAME>[ \t]*([^< \t\n\f\r]{8,})[ \t]*</",
+            ),
             // KEY=value lines of .env files and shell scripts
-            GenericPattern {
-                vendor: "assignment",
-                group: 1,
-                re: Regex::new(&format!(
-                    r#"(?im)^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*{}[ \t]*=[ \t]*([^ \t\n\f\r"'#$]{{8,}})"#,
-                    SECRET_NAME_UPPER
-                ))
-                .expect("valid env assignment pattern"),
-            },
-            // scheme://user:password@host
-            GenericPattern {
-                vendor: "url_password",
-                group: 1,
-                re: Regex::new(
-                    r"(?-u:\b)[a-zA-Z][a-zA-Z0-9+.-]*://[^ \t\n\f\r:/@]+:([^ \t\n\f\r@/]{3,})@",
-                )
-                .expect("valid url pattern"),
-            },
+            pat(
+                "assignment",
+                Place::Env,
+                r#"(?im)^[ \t]*(?:export[ \t]+)?(?:[A-Z0-9_]*NAME|pass)=([^ \t\n\f\r"']{8,})"#,
+            ),
+            // KEY=value elsewhere on a line: a compose list, docker -e, a Dockerfile
+            pat(
+                "assignment",
+                Place::Env,
+                r#"(?:^|[ \t\n"'?&;:,])[A-Z0-9_]*NAME_UPPER=([^ \t\n\f\r"'`;&,)]{8,})"#,
+            ),
+            // ENV KEY value in a Dockerfile, set -x KEY value in fish
+            pat(
+                "assignment",
+                Place::Env,
+                r#"(?im)^[ \t]*(?:ENV|set(?:[ \t]+-[a-z]+)+)[ \t]+[A-Z0-9_]*NAME[ \t]+["']?([^ \t\n\f\r"'=]{8,})"#,
+            ),
+            // key = value
+            pat(
+                "assignment",
+                Place::Bare,
+                r#"(?im)^[ \t]*(?:export[ \t]+)?[A-Z0-9_]*NAME[ \t]*=[ \t]*([^ \t\n\f\r"']{8,})"#,
+            ),
+            // spring.datasource.password = value
+            pat(
+                "assignment",
+                Place::Loose,
+                r#"(?im)^[ \t]*[A-Z0-9_.-]*NAME[ \t]*=[ \t]*([^ \t\n\f\r"']{8,})"#,
+            ),
+            // --password=value, ?token=value, ;Password=value;
+            pat(
+                "assignment",
+                Place::Loose,
+                r#"(?i)[ \t"'?&;:][A-Z0-9_.-]*NAME=([^ \t\n\f\r"'`;&,)]{8,})"#,
+            ),
+            // key: value lines of YAML, where the value is the rest of the line
+            pat(
+                "assignment",
+                Place::Bare,
+                r#"(?im)^[ \t]*(?:-[ \t]+)?["']?[0-9A-Z_.-]*NAME["']?[ \t]*:[ \t]+([^ \t\n\f\r"']{8,})[ \t]*(?:#[^\n]*)?\r?$"#,
+            ),
+            // ${KEY:-value}
+            pat(
+                "assignment",
+                Place::Env,
+                r#"(?i)\$\{[A-Z0-9_]*NAME:?[-=]([^ \t\n\f\r"'}]{8,})\}"#,
+            ),
+            // Authorization: Bearer value
+            pat(
+                "authorization",
+                Place::Loose,
+                r"(?i)(?-u:\b)bearer[ \t]+([A-Z0-9._~+/=-]{16,})",
+            ),
+            pat(
+                "authorization",
+                Place::Quoted,
+                r#"(?i)authorization\\?["']?[ \t]*[:=,][ \t]*\\?["']?basic[ \t]+([A-Z0-9+/=]{8,})"#,
+            ),
+            // scheme://user:password@host, where the password may hold an @ itself
+            pat(
+                "url_password",
+                Place::Quoted,
+                r"(?-u:\b)[a-zA-Z][a-zA-Z0-9+.-]*://[^ \t\n\f\r:/@]*:([^ \t\n\f\r/]{3,})@",
+            ),
         ]
     })
 }
 
-/// looksLikeCode keeps a value that is a reference rather than a secret: a
-/// call, a variable, a template placeholder.
-pub fn looks_like_code(v: &str) -> bool {
-    v.chars()
-        .any(|c| matches!(c, '(' | ')' | '{' | '}' | '<' | '>' | '$'))
-        || v.starts_with("os.")
-        || v.starts_with("process.env")
+/// Keeps a value that is a reference rather than a secret: a call, a variable, a
+/// template placeholder. It has to be one as a whole, since a password may hold any of
+/// their characters.
+fn looks_like_code(v: &str, place: Place) -> bool {
+    static SHAPES: OnceLock<[Regex; 6]> = OnceLock::new();
+    let [reference, placeholder, call, kind, name, argument] = SHAPES.get_or_init(|| {
+        [
+            // $NAME, os.environ, process.env.NAME, API_KEY (the name of a variable), and
+            // a command or template left open
+            r"^\$[A-Za-z_]+[0-9]?$|^os\.environ|^process\.env|^\$[({]|^\{\{|^`|^[A-Z][A-Z0-9_]*_(?:PASSWORD|PASSWD|PASS|PWD|SECRET|TOKEN|KEY)$",
+            r"\$\{[^}]*\}|\$\([^)]*\)|\{\{[^}]*\}\}|\{[A-Za-z_][\w.]*\}|^<[^<>]*>$",
+            r"^[A-Za-z_][\w.:]*[!?]?\(",
+            // String, Option<String>, list[str], and what a line of code ends with
+            r"^[A-Z][a-z]+(?:[A-Z][a-z]+)*$|^[A-Za-z_][\w.:]*(?:<.*>|\[.*\])$|[,;{(\[]$|^(?:self|this)\.|^::|^\(.*\)$",
+            r"^[A-Za-z_.:/~(-]+$",
+            // an argument on a line of its own: password=settings.password,
+            r"^[A-Za-z_]+(?:\.[A-Za-z_]+)*[,)\[]+$|^[a-z_]+(?:\.[a-z_]+)+$",
+        ]
+        .map(|p| Regex::new(p).expect("valid code shape"))
+    });
+    // In quotes a call is whole; without them it may go on after a space.
+    let is_call = call.is_match(v) && (place != Place::Quoted || v.ends_with(')'));
+    let is_kind = matches!(place, Place::Bare | Place::Loose) && kind.is_match(v);
+    let is_name = place == Place::Loose && name.is_match(v);
+    let is_argument = place == Place::Env && argument.is_match(v);
+    if reference.is_match(v) || is_call || is_kind || is_name || is_argument {
+        return true;
+    }
+    // "${USER}-${TOKEN}": code, unless a secret's worth of text is left without them
+    let rest = placeholder.replace_all(v, "");
+    rest.len() < v.len() && rest.len() < 8
 }
 
 /// mask_token keeps a short non-sensitive prefix and the last 4 characters so
@@ -397,6 +510,121 @@ mod tests {
         ] {
             let (got, _) = mask_secrets(input);
             assert_eq!(got, want, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn named_secrets_are_masked_however_they_are_written() {
+        for (input, secret) in [
+            ("POSTGRES_PASSWORD: supersecret123", "supersecret123"),
+            (
+                "  - db_password: supersecret123  # the old one",
+                "supersecret123",
+            ),
+            ("env:\r\n  POSTGRES_PASSWORD: changeme\r\n", "changeme"),
+            ("SECRET_KEY=abcdefgh12345", "abcdefgh12345"),
+            ("SECRET_KEY = \"django-insecure-12\"", "django-insecure-12"),
+            ("token := \"abcdefgh12345\"", "abcdefgh12345"),
+            ("DB_PASS=abcdefgh12345", "abcdefgh12345"),
+            ("ENCRYPTION_KEY=abcdefgh12345", "abcdefgh12345"),
+            ("DB_PASSWORD=hun#ter2hunter2", "ter2hunter2"),
+            ("DB_PASSWORD=hun$ter2hunter2", "ter2hunter2"),
+            ("password = \"hun<ter2hunter2\"", "ter2hunter2"),
+            ("password = \"p{ssw}rd12345\"", "rd12345"),
+            ("password = \"it's-hunter2\"", "hunter2"),
+            ("password = \"ab(hunter2hunter2\"", "hunter2"),
+            ("PASSWORD=Hunterhunter", "Hunterhunter"),
+            ("PASSWORD=hunter2hunter2;", "hunter2"),
+            ("SECRET_KEY_BASE=hunter2hunter2", "hunter2"),
+            ("DB_PASSWORD_1=hunter2hunter2", "hunter2"),
+            ("PASS=hunter2hunter2", "hunter2"),
+            ("    - POSTGRES_PASSWORD=supersecret", "supersecret"),
+            ("    - \"POSTGRES_PASSWORD=supersecret\"", "supersecret"),
+            ("docker run -e DB_PASSWORD=supersecret pg", "supersecret"),
+            ("ENV DB_PASSWORD=supersecret", "supersecret"),
+            ("ENV DB_PASSWORD supersecret", "supersecret"),
+            ("set -gx DB_PASSWORD supersecret", "supersecret"),
+            ("mysql --password=hunter2hunter2 -u x", "hunter2"),
+            ("Server=x;Password=hunter2hunter2;User=y", "hunter2"),
+            ("https://example.com/?token=hunter2hunter2&x=1", "hunter2"),
+            ("//npm.example.com/:_authToken=hunter2hunter2", "hunter2"),
+            ("spring.datasource.password=hunter2hunter2", "hunter2"),
+            ("db-password = hunter2hunter2", "hunter2"),
+            ("x: ${DB_PASSWORD:-hunter2hunter2}", "hunter2"),
+            ("let password: &str = \"hunter2hunter2\";", "hunter2"),
+            ("const password: string = 'hunter2hunter2';", "hunter2"),
+            ("password = b\"hunter2hunter2\"", "hunter2"),
+            (
+                "os.environ[\"DB_PASSWORD\"] = \"hunter2hunter2\"",
+                "hunter2",
+            ),
+            ("{\\\"password\\\":\\\"hunter2hunter2\\\"}", "hunter2"),
+            ("define( 'AUTH_KEY', 'hunter2 hunter2' );", "hunter2"),
+            ("<password>hunter2hunter2</password>", "hunter2"),
+            ("Authorization: Bearer hunter2hunter2hunter2", "hunter2"),
+            ("Authorization: Basic aHVudGVyMjpodW50ZXIy", "aHVudGVy"),
+            ("redis://:hunter2hunter2@host:6379/0", "hunter2"),
+            ("postgres://u:hunter2@hunter2@host/db", "hunter2"),
+        ] {
+            let (got, report) = mask_secrets(input);
+            assert_eq!(report.total, 1, "{input} -> {got}");
+            assert!(!got.contains(secret), "{input} -> {got}");
+        }
+        assert_eq!(
+            mask_secrets("- db_password: supersecret123  # old").0,
+            "- db_password: [REDACTED:assignment]  # old"
+        );
+    }
+
+    #[test]
+    fn code_without_a_secret_stays_readable() {
+        for input in [
+            "    password: Option<String>,",
+            "    token: SecretString",
+            "  password: Optional[str]",
+            "    apiKey: config.apiKey,",
+            "TOKEN=$(cat /run/secrets/x)",
+            "TOKEN=${GITHUB_TOKEN}",
+            "TOKEN=$GITHUB_TOKEN",
+            "TOKEN=${{ secrets.TOKEN }}",
+            "secret: ${{ secrets.DEPLOY_KEY }}",
+            "url_token = \"${USER}-${TOKEN}\"",
+            "password = \"<your-password>\"",
+            "token = getToken(user)",
+            "bypass: something-long",
+            "compass = northnorthwest",
+            "    password=settings.password,",
+            "    token=access_token,",
+            "connect(user, password=db_password)",
+            "self.token = other_token",
+            "batch.token = (some_token *) malloc(n);",
+            "--signing-key=/path/to/signing.key",
+            "apiKey: \"OPENAI_API_KEY\"",
+            "x_token: (node.x_token)",
+            "supports bearer authentication-with-tokens",
+            "if s == \"-----BEGIN PRIVATE KEY-----\" { go(); }\nif s == \"-----END PRIVATE KEY-----\" {}",
+        ] {
+            assert_eq!(mask_secrets(input).0, input);
+        }
+    }
+
+    #[test]
+    fn private_keys_are_masked_whole_and_keep_their_lines() {
+        let body = "QUJDREVGR0hJSktMTU5PUA==";
+        for (kind, end) in [
+            ("RSA PRIVATE KEY", true),
+            ("PGP PRIVATE KEY BLOCK", true),
+            ("PRIVATE KEY", false),
+        ] {
+            let mut key = format!("a\n-----BEGIN {kind}-----\n{body}\n{body}\n");
+            if end {
+                key.push_str(&format!("-----END {kind}-----\n"));
+            }
+            key.push_str("after");
+            let (got, _) = mask_secrets(&key);
+            assert!(!got.contains(body), "{got}");
+            assert_eq!(got.lines().count(), key.lines().count(), "{got}");
+            assert!(got.ends_with("\nafter"), "{got}");
         }
     }
 

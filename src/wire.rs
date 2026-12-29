@@ -241,12 +241,15 @@ fn write_tool_wire(t: &ToolWireTarget, enable: bool) -> Result<()> {
     mkdir_all_mode(&config_parent(&t.config_path), 0o755)?;
 
     let mut root: Map<String, Value> = Map::new();
-    if let Ok(b) = fs::read(&t.config_path) {
-        let text = String::from_utf8_lossy(&b);
-        if !text.trim().is_empty() {
+    match fs::read(&t.config_path) {
+        Ok(b) if b.trim_ascii().is_empty() => {}
+        Ok(b) => {
             root = serde_json::from_slice::<Map<String, Value>>(&b)
                 .map_err(|e| ProwlError::new(format!("parse existing json: {}", e)))?;
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Settings that cannot be read are not settings to replace.
+        Err(e) => return Err(e.into()),
     }
 
     let sec_key = json_section_key(&t.format);
@@ -264,7 +267,9 @@ fn write_tool_wire(t: &ToolWireTarget, enable: bool) -> Result<()> {
         sec.insert("prowl".to_string(), prowl_entry_for_format(&t.format));
         root.insert(sec_key.to_string(), Value::Object(sec));
     } else {
-        sec.remove("prowl");
+        if sec.remove("prowl").is_none() {
+            return Ok(());
+        }
         root.insert(sec_key.to_string(), Value::Object(sec));
     }
 
@@ -328,7 +333,10 @@ fn remove_codex_prowl_block(s: &str) -> String {
     let mut skipping = false;
     for line in s.split('\n') {
         let trimmed = line.trim();
-        if trimmed == "[mcp_servers.prowl]" {
+        // Its sub-tables go too: [mcp_servers.prowl.env] alone is a server with no
+        // command, and Codex refuses to start on that.
+        if trimmed.starts_with("[mcp_servers.prowl]") || trimmed.starts_with("[mcp_servers.prowl.")
+        {
             skipping = true;
             continue;
         }
@@ -397,6 +405,25 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn unwire_leaves_other_settings_as_they_were() {
+        let _guard = lock_env();
+        let home = TempHome::new("untouched");
+        env::set_var("PATH", "");
+        let claude = home.path.join(".claude.json");
+        let text = "{\"z\":1,  \"mcpServers\":{}}";
+        fs::write(&claude, text).unwrap();
+        unwire_tools("claude").unwrap();
+        assert_eq!(fs::read_to_string(&claude).unwrap(), text);
+
+        assert_eq!(
+            remove_codex_prowl_block(
+                "a = 1\n[mcp_servers.prowl] # mine\ncommand = \"x\"\n[mcp_servers.prowl.env]\nA = \"b\"\n[other]\nb = 2\n"
+            ),
+            "a = 1\n[other]\nb = 2\n"
+        );
     }
 
     #[test]

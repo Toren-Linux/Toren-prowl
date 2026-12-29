@@ -13,7 +13,8 @@ dependencies) for **Toren Linux** and any Linux or macOS machine.
 - **Secrets are masked** in everything it returns: known API key formats
   (OpenAI, Anthropic, GitHub, AWS, Stripe, Google, Slack, Hugging Face and
   others), private keys, `password` / `token` / `secret` / `api_key` values in
-  code, config and `KEY=value` lines, and passwords in URLs.
+  code, config and `KEY=value` lines, `Authorization` headers, and passwords in
+  URLs.
 - **It stays inside the project.** A path that leads outside it, including
   through a symlink, is refused, and `.git`, `node_modules`, build output and
   similar folders are never read.
@@ -69,8 +70,13 @@ toren-prowl files --glob '*.go'
 
 Masking is pattern based. It catches the formats above; a secret with no
 recognisable name or format (a bare random string in a file) is returned as it
-is. Keep real secrets out of the project, in `.env` files (hidden files are not
-searched) or a secret store.
+is. So is a named one that is shorter than 8 characters, holds spaces, sits on
+the line below its name, or reads like code (`password: Capitalised`,
+`$variable`).
+
+Hidden files such as `.env` are never searched or listed, but `prowl_read` opens
+one that is asked for by name, masked like any other file. Keep real secrets out
+of the project, in a secret store.
 
 ## Building
 

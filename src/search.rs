@@ -61,6 +61,8 @@ impl Workspace {
 
     fn search_ripgrep(&self, rg: &str, o: &SearchOptions) -> Result<Vec<Hit>> {
         let mut args: Vec<String> = vec![
+            // A user's ripgrep settings could follow links out of the project.
+            "--no-config".into(),
             "--json".into(),
             "--smart-case".into(),
             "--max-filesize".into(),
@@ -72,14 +74,7 @@ impl Workspace {
             "--sort".into(),
             "path".into(),
         ];
-        for d in SKIP_DIRS {
-            args.push("--glob".into());
-            args.push(format!("!{}/", d));
-        }
-        if !o.glob.is_empty() {
-            args.push("--glob".into());
-            args.push(o.glob.clone());
-        }
+        push_globs(&mut args, &o.glob);
         if !o.regex {
             args.push("--fixed-strings".into());
         }
@@ -109,6 +104,7 @@ impl Workspace {
         });
 
         let mut hits: Vec<Hit> = Vec::new();
+        let mut file = MaskedFile::default();
         let limit = o.effective_limit();
         let mut reader = std::io::BufReader::new(stdout);
         let mut buf: Vec<u8> = Vec::new();
@@ -138,7 +134,10 @@ impl Workspace {
                 .strip_prefix("./")
                 .unwrap_or(&ev.data.path.text)
                 .to_string();
-            hits.push(make_hit(&path, ev.data.line_number, &ev.data.lines.text));
+            if file.path != path {
+                file = MaskedFile::read(self, &path);
+            }
+            hits.push(file.hit(ev.data.line_number, &ev.data.lines.text));
         }
         drop(reader);
         let _ = child.kill();
@@ -187,15 +186,8 @@ impl Workspace {
         };
         let mut files: Vec<String> = Vec::new();
         if let Some(rg) = look_path("rg") {
-            let mut args: Vec<String> = vec!["--files".into()];
-            for d in SKIP_DIRS {
-                args.push("--glob".into());
-                args.push(format!("!{}/", d));
-            }
-            if !glob.is_empty() {
-                args.push("--glob".into());
-                args.push(glob.to_string());
-            }
+            let mut args: Vec<String> = vec!["--no-config".into(), "--files".into()];
+            push_globs(&mut args, glob);
             let output = Command::new(rg)
                 .args(&args)
                 .current_dir(&self.root)
@@ -301,9 +293,11 @@ fn walk_search(
             Err(_) => continue,
         };
         let rel = ws.rel(&path.to_string_lossy());
+        let mut file: Option<MaskedFile> = None;
         for (i, line) in text.split('\n').enumerate() {
             if matcher.matches(line) {
-                hits.push(make_hit(&rel, (i + 1) as i64, line));
+                let file = file.get_or_insert_with(|| MaskedFile::new(&rel, &text));
+                hits.push(file.hit((i + 1) as i64, line));
                 if hits.len() >= limit {
                     return true;
                 }
@@ -374,6 +368,55 @@ impl Matcher {
             Matcher::LowerLiteral(q) => s.to_lowercase().contains(q),
             Matcher::Literal(q) => s.contains(q),
         }
+    }
+}
+
+/// The user's glob, then the folders and hidden files that stay out whatever it says:
+/// for ripgrep the last glob that matches a path decides.
+fn push_globs(args: &mut Vec<String>, glob: &str) {
+    let skipped = SKIP_DIRS.iter().map(|d| format!("!{}/", d));
+    let user = (!glob.is_empty()).then(|| glob.to_string());
+    for g in user.into_iter().chain(skipped).chain(["!.*".to_string()]) {
+        args.push("--glob".into());
+        args.push(g);
+    }
+}
+
+/// A file with hits, masked as a whole: a line from the middle of a private key does
+/// not look like a secret by itself.
+#[derive(Default)]
+struct MaskedFile {
+    path: String,
+    lines: Vec<(String, String)>,
+}
+
+impl MaskedFile {
+    fn new(path: &str, text: &str) -> Self {
+        let (masked, _) = mask_secrets(text);
+        let lines = text.split('\n').zip(masked.split('\n'));
+        MaskedFile {
+            path: path.to_string(),
+            lines: lines.map(|(a, b)| (a.into(), b.into())).collect(),
+        }
+    }
+
+    fn read(ws: &Workspace, path: &str) -> Self {
+        let text = ws
+            .resolve(path)
+            .ok()
+            .and_then(|p| fs::read_to_string(p).ok());
+        Self::new(path, &text.unwrap_or_default())
+    }
+
+    /// The hit on LINE, whose text was TEXT when it was found; masked by itself when the
+    /// file has changed since.
+    fn hit(&self, line: i64, text: &str) -> Hit {
+        let found = text.trim_end_matches(['\r', '\n']);
+        let masked = usize::try_from(line - 1)
+            .ok()
+            .and_then(|i| self.lines.get(i))
+            .filter(|(raw, _)| raw.trim_end_matches('\r') == found);
+        make_hit(&self.path, line, masked.map_or(found, |(_, m)| m))
     }
 }
 
@@ -616,6 +659,42 @@ mod tests {
         let h = make_hit("p", 1, &long);
         assert_eq!(h.text.chars().count(), 301);
         assert!(h.text.ends_with('…'));
+    }
+
+    #[test]
+    fn hits_inside_a_key_are_masked_and_hidden_files_stay_out() {
+        let root = std::env::temp_dir().join(format!("toren-prowl-hits-{}", std::process::id()));
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        let body = "QUJDREVGR0hJSktMTU5PUA==";
+        let key =
+            format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\nneedle\n");
+        fs::write(root.join("id.pem"), key).unwrap();
+        fs::write(root.join(".env"), "needle\n").unwrap();
+        fs::write(root.join("node_modules/a.js"), "needle\n").unwrap();
+        let ws = Workspace::open(&root).unwrap();
+        let opts = |query: &str, glob: &str| SearchOptions {
+            query: query.into(),
+            glob: glob.into(),
+            ..Default::default()
+        };
+
+        let walked = ws.search_walk(&opts("QUJDREVG", "")).unwrap();
+        assert_eq!(walked.len(), 1);
+        assert!(!walked[0].text.contains(body));
+        assert_eq!(ws.search_walk(&opts("needle", "")).unwrap()[0].line, 4);
+        if let Some(rg) = look_path("rg") {
+            assert_eq!(
+                ws.search_ripgrep(&rg, &opts("QUJDREVG", "")).unwrap(),
+                walked
+            );
+            let hits = ws.search_ripgrep(&rg, &opts("needle", "")).unwrap();
+            assert_eq!((hits.len(), hits[0].text.as_str()), (1, "needle"));
+            for glob in [".env", "*.js", "node_modules/**"] {
+                let hits = ws.search_ripgrep(&rg, &opts("needle", glob)).unwrap();
+                assert!(hits.is_empty(), "{glob}: {hits:?}");
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

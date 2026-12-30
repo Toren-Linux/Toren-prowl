@@ -92,3 +92,7 @@ of the project, in a secret store.
 cargo build --release --locked
 cargo test --locked
 ```
+
+## Licence
+
+[MIT](LICENSE)

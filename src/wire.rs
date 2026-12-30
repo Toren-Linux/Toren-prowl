@@ -95,7 +95,7 @@ pub fn supported_tools() -> Vec<ToolWireTarget> {
             "antigravity",
             "Antigravity",
             &["antigravity", "agy"],
-            join_path(&h, &[".gemini", "antigravity", "mcp_config.json"]),
+            join_path(&h, &[".gemini", "config", "mcp_config.json"]),
             "json-mcpServers",
         ),
         tool(
@@ -139,6 +139,8 @@ pub fn wire_tools(target: &str, only_installed: bool) -> Result<Vec<ToolWireTarg
     let tools = tool_status();
     let mut updated: Vec<ToolWireTarget> = Vec::new();
     let mut matched = false;
+    // one tool's broken settings must not keep the others out
+    let mut failed: Vec<String> = Vec::new();
     for mut t in tools {
         if !target.is_empty() && t.id != target {
             continue;
@@ -148,16 +150,17 @@ pub fn wire_tools(target: &str, only_installed: bool) -> Result<Vec<ToolWireTarg
             continue;
         }
         if let Err(e) = write_tool_wire(&t, true) {
-            return Err(ProwlError::new(format!(
-                "wire {} ({}): {}",
-                t.id, t.config_path, e
-            )));
+            failed.push(format!("wire {} ({}): {}", t.id, t.config_path, e));
+            continue;
         }
         t.wired = true;
         updated.push(t);
     }
     if !target.is_empty() && !matched {
         return Err(ProwlError::new(format!("unknown tool {:?}", target)));
+    }
+    if !failed.is_empty() {
+        return Err(ProwlError::new(failed.join("\n")));
     }
     Ok(updated)
 }
@@ -168,22 +171,25 @@ pub fn unwire_tools(target: &str) -> Result<Vec<ToolWireTarget>> {
     let tools = tool_status();
     let mut updated: Vec<ToolWireTarget> = Vec::new();
     let mut matched = false;
+    // one tool's broken settings must not keep the others out
+    let mut failed: Vec<String> = Vec::new();
     for mut t in tools {
         if !target.is_empty() && t.id != target {
             continue;
         }
         matched = true;
         if let Err(e) = write_tool_wire(&t, false) {
-            return Err(ProwlError::new(format!(
-                "unwire {} ({}): {}",
-                t.id, t.config_path, e
-            )));
+            failed.push(format!("unwire {} ({}): {}", t.id, t.config_path, e));
+            continue;
         }
         t.wired = false;
         updated.push(t);
     }
     if !target.is_empty() && !matched {
         return Err(ProwlError::new(format!("unknown tool {:?}", target)));
+    }
+    if !failed.is_empty() {
+        return Err(ProwlError::new(failed.join("\n")));
     }
     Ok(updated)
 }
@@ -227,21 +233,44 @@ fn config_parent(path: &str) -> PathBuf {
     }
 }
 
+/// The file earlier versions wrote for a tool that now reads another one.
+fn old_config_path(id: &str) -> Option<String> {
+    match id {
+        "antigravity" => Some(join_path(
+            &home_dir(),
+            &[".gemini", "antigravity", "mcp_config.json"],
+        )),
+        _ => None,
+    }
+}
+
 fn write_tool_wire(t: &ToolWireTarget, enable: bool) -> Result<()> {
     if t.format == "codex-toml" {
         return write_codex_toml(&t.config_path, enable);
     }
+    // The old file goes first, in case it is a link to the new one. A fault in
+    // it is reported, but does not stop the new one from being written.
+    let old = match old_config_path(&t.id) {
+        Some(p) => write_json_wire(&p, &t.format, false)
+            .map_err(|e| ProwlError::new(format!("old settings {}: {}", p, e))),
+        None => Ok(()),
+    };
+    write_json_wire(&t.config_path, &t.format, enable)?;
+    old
+}
+
+fn write_json_wire(path: &str, format: &str, enable: bool) -> Result<()> {
     if !enable {
-        if let Err(e) = fs::metadata(&t.config_path) {
+        if let Err(e) = fs::metadata(path) {
             if e.kind() == std::io::ErrorKind::NotFound {
                 return Ok(());
             }
         }
     }
-    mkdir_all_mode(&config_parent(&t.config_path), 0o755)?;
+    mkdir_all_mode(&config_parent(path), 0o755)?;
 
     let mut root: Map<String, Value> = Map::new();
-    match fs::read(&t.config_path) {
+    match fs::read(path) {
         Ok(b) if b.trim_ascii().is_empty() => {}
         Ok(b) => {
             root = serde_json::from_slice::<Map<String, Value>>(&b)
@@ -252,7 +281,7 @@ fn write_tool_wire(t: &ToolWireTarget, enable: bool) -> Result<()> {
         Err(e) => return Err(e.into()),
     }
 
-    let sec_key = json_section_key(&t.format);
+    let sec_key = json_section_key(format);
     let mut sec = match root.get(sec_key) {
         Some(Value::Object(m)) => m.clone(),
         _ => {
@@ -264,7 +293,7 @@ fn write_tool_wire(t: &ToolWireTarget, enable: bool) -> Result<()> {
     };
 
     if enable {
-        sec.insert("prowl".to_string(), prowl_entry_for_format(&t.format));
+        sec.insert("prowl".to_string(), prowl_entry_for_format(format));
         root.insert(sec_key.to_string(), Value::Object(sec));
     } else {
         if sec.remove("prowl").is_none() {
@@ -275,7 +304,7 @@ fn write_tool_wire(t: &ToolWireTarget, enable: bool) -> Result<()> {
 
     let mut out = marshal_indent(&Value::Object(root)).into_bytes();
     out.push(b'\n');
-    write_file_mode(Path::new(&t.config_path), &out, 0o644)?;
+    write_file_mode(Path::new(path), &out, 0o644)?;
     Ok(())
 }
 
@@ -488,7 +517,7 @@ mod tests {
         // Claude, Gemini, etc. use mcpServers.
         for rel in [
             ".gemini/settings.json",
-            ".gemini/antigravity/mcp_config.json",
+            ".gemini/config/mcp_config.json",
             ".cursor/mcp.json",
             ".codeium/windsurf/mcp_config.json",
         ] {
@@ -669,6 +698,23 @@ mod tests {
     }
 
     #[test]
+    fn one_broken_config_does_not_stop_the_others() {
+        let _guard = lock_env();
+        let home = TempHome::new("broken-one");
+        env::set_var("PATH", "");
+        let wired = || tool_status().iter().filter(|t| t.wired).count();
+        wire_tools("", false).unwrap();
+        assert_eq!(wired(), 8);
+        unwire_tools("").unwrap();
+        fs::write(home.path.join(".claude.json"), "{not json").unwrap();
+        let err = wire_tools("", false).unwrap_err().to_string();
+        assert!(err.starts_with("wire claude ("), "{err}");
+        assert_eq!(wired(), 7);
+        unwire_tools("").unwrap_err();
+        assert_eq!(wired(), 0);
+    }
+
+    #[test]
     fn invalid_json_config_is_an_error() {
         let _guard = lock_env();
         let home = TempHome::new("badjson");
@@ -683,6 +729,114 @@ mod tests {
         assert!(!fs::read_to_string(home.path.join(".claude.json"))
             .unwrap()
             .contains("prowl"));
+    }
+
+    const AGY: &str = ".gemini/config/mcp_config.json";
+    const AGY_OLD: &str = ".gemini/antigravity/mcp_config.json";
+
+    fn agy_home(name: &str, files: &[(&str, &str)]) -> TempHome {
+        let home = TempHome::new(name);
+        env::set_var("PATH", "");
+        for (rel, text) in files {
+            let path = home.path.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        home
+    }
+
+    fn read_json(home: &TempHome, rel: &str) -> Value {
+        serde_json::from_slice(&fs::read(home.path.join(rel)).unwrap()).unwrap()
+    }
+
+    fn agy_wired() -> bool {
+        let tools = tool_status();
+        tools.iter().find(|t| t.id == "antigravity").unwrap().wired
+    }
+
+    #[test]
+    fn antigravity_empty_file_is_no_servers() {
+        let _guard = lock_env();
+        for text in ["", " \n"] {
+            let home = agy_home("agy-empty", &[(AGY, text)]);
+            unwire_tools("antigravity").unwrap();
+            assert_eq!(fs::read_to_string(home.path.join(AGY)).unwrap(), text);
+            wire_tools("antigravity", false).unwrap();
+            assert!(agy_wired());
+            assert_eq!(
+                read_json(&home, AGY)["mcpServers"]["prowl"]["command"],
+                "toren-prowl"
+            );
+            // The old file is not made.
+            assert!(!home.path.join(AGY_OLD).exists());
+        }
+    }
+
+    #[test]
+    fn antigravity_moves_from_the_old_file() {
+        let _guard = lock_env();
+        let old =
+            r#"{"a":1,"mcpServers":{"prowl":{"command":"toren-prowl"},"mine":{"command":"x"}}}"#;
+        let new = r#"{"b":2,"mcpServers":{"other":{"url":"http://x"}}}"#;
+        let old_after = json!({"a": 1, "mcpServers": {"mine": {"command": "x"}}});
+
+        let home = agy_home("agy-wire", &[(AGY_OLD, old), (AGY, new)]);
+        // Antigravity does not read the old file, so it does not count.
+        assert!(!agy_wired());
+        wire_tools("antigravity", false).unwrap();
+        assert!(agy_wired());
+        assert_eq!(read_json(&home, AGY_OLD), old_after);
+        let cfg = read_json(&home, AGY);
+        assert_eq!(cfg["b"], 2);
+        assert_eq!(cfg["mcpServers"]["other"]["url"], "http://x");
+        unwire_tools("antigravity").unwrap();
+        assert!(!agy_wired());
+        assert_eq!(
+            read_json(&home, AGY),
+            serde_json::from_str::<Value>(new).unwrap()
+        );
+        drop(home);
+
+        // Unwire clears the old file even when the new one was never written.
+        let home = agy_home("agy-unwire", &[(AGY_OLD, old)]);
+        unwire_tools("antigravity").unwrap();
+        assert_eq!(read_json(&home, AGY_OLD), old_after);
+        assert!(!home.path.join(AGY).exists());
+    }
+
+    #[test]
+    fn antigravity_old_file_may_link_to_the_new_one() {
+        let _guard = lock_env();
+        let home = agy_home("agy-link", &[(AGY, "")]);
+        let old = home.path.join(AGY_OLD);
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(home.path.join(AGY), &old).unwrap();
+        wire_tools("antigravity", false).unwrap();
+        assert!(agy_wired());
+    }
+
+    #[test]
+    fn antigravity_invalid_json_is_left_alone() {
+        let _guard = lock_env();
+        let bad = "{not json";
+        let home = agy_home("agy-bad", &[(AGY, bad)]);
+        for res in [
+            wire_tools("antigravity", false),
+            unwire_tools("antigravity"),
+        ] {
+            let err = res.unwrap_err().to_string();
+            assert!(err.contains(AGY) && err.contains("parse existing json:"));
+        }
+        assert_eq!(fs::read_to_string(home.path.join(AGY)).unwrap(), bad);
+        assert!(!agy_wired());
+        drop(home);
+
+        // A broken old file is named, and the new one is written all the same.
+        let home = agy_home("agy-bad-old", &[(AGY_OLD, bad)]);
+        let err = wire_tools("antigravity", false).unwrap_err().to_string();
+        assert!(err.contains(AGY_OLD), "{err}");
+        assert_eq!(fs::read_to_string(home.path.join(AGY_OLD)).unwrap(), bad);
+        assert!(agy_wired());
     }
 
     #[test]

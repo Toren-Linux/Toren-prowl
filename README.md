@@ -59,12 +59,20 @@ toren-prowl files --glob '*.go'
 | `opencode` | OpenCode | `~/.config/opencode/opencode.json` (`mcp.prowl`) |
 | `codex` | Codex CLI | `~/.codex/config.toml` (`[mcp_servers.prowl]`) |
 | `gemini` | Gemini CLI | `~/.gemini/settings.json` (`mcpServers.prowl`) |
-| `antigravity` | Antigravity | `~/.gemini/antigravity/mcp_config.json` (`mcpServers.prowl`) |
+| `antigravity` | Antigravity | `~/.gemini/config/mcp_config.json` (`mcpServers.prowl`) |
 | `cursor` | Cursor | `~/.cursor/mcp.json` (`mcpServers.prowl`) |
 | `windsurf` | Windsurf | `~/.codeium/windsurf/mcp_config.json` (`mcpServers.prowl`) |
 | `zed` | Zed | `~/.config/zed/settings.json` (`context_servers.prowl`) |
 
 `wire` only changes a tool's settings when you run it.
+
+Tools move their settings files now and then. This asks the ones installed here
+(Claude Code, OpenCode, Antigravity) whether they see prowl after `wire`, in a
+throwaway home folder:
+
+```sh
+cargo test --locked --test live -- --ignored --nocapture
+```
 
 ## What masking does not catch
 

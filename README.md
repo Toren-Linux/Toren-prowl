@@ -8,11 +8,10 @@ dependencies) for **Toren Linux** and any Linux or macOS machine.
   when it needs it, talks to it over stdin/stdout (MCP), and stops it with
   itself. There is no server, no open port, no index and no database.
 - **Always current.** Every search reads the files as they are now, through
-  [ripgrep](https://github.com/BurntSushi/ripgrep) when it is installed (fast,
-  honours `.gitignore`, skips hidden files) and a plain walk otherwise.
+  [ripgrep](https://github.com/BurntSushi/ripgrep) when it is installed (honours `.gitignore`, skips hidden files) and a plain walk otherwise.
 - **Secrets are masked** in everything it returns: known API key formats
-  (OpenAI, Anthropic, GitHub, AWS, Stripe, Google, Slack, Hugging Face and
-  others), private keys, `password` / `token` / `secret` / `api_key` values in
+  (OpenAI, Anthropic, OpenRouter, GitHub, AWS, Stripe, Google, Slack, Hugging Face,
+  Groq, Perplexity, xAI, npm, PyPI and JWT), private keys, `password` / `token` / `secret` / `api_key` values in
   code, config and `KEY=value` lines, `Authorization` headers, and passwords in
   URLs.
 - **It stays inside the project.** A path that leads outside it, including
@@ -42,6 +41,7 @@ toren-prowl files --glob '*.go'
 | `toren-prowl wire [tool \| --installed \| --all]` | Add prowl to coding tools' MCP settings, keeping everything else in them. |
 | `toren-prowl unwire [tool]` | Remove it again. |
 | `toren-prowl status` | Which coding tools are installed, and which have prowl. |
+| `toren-prowl version` | Print the version (`--version` works too). |
 
 ## MCP tools
 
@@ -64,7 +64,8 @@ toren-prowl files --glob '*.go'
 | `windsurf` | Windsurf | `~/.codeium/windsurf/mcp_config.json` (`mcpServers.prowl`) |
 | `zed` | Zed | `~/.config/zed/settings.json` (`context_servers.prowl`) |
 
-`wire` only changes a tool's settings when you run it.
+`wire` only changes a tool's settings when you run it. OpenCode and Zed use
+`$XDG_CONFIG_HOME` when it is set.
 
 Tools move their settings files now and then. This asks the ones installed here
 (Claude Code, OpenCode, Antigravity) whether they see prowl after `wire`, in a
@@ -78,9 +79,9 @@ cargo test --locked --test live -- --ignored --nocapture
 
 Masking is pattern based. It catches the formats above; a secret with no
 recognisable name or format (a bare random string in a file) is returned as it
-is. So is a named one that is shorter than 8 characters, holds spaces, sits on
-the line below its name, or reads like code (`password: Capitalised`,
-`$variable`).
+is. So is a named one that is shorter than 8 characters (3 for a URL password),
+holds spaces (except in PHP `define()`), sits unquoted on the line below its
+name, or reads like code (`password: Capitalised`, `$variable`).
 
 Hidden files such as `.env` are never searched or listed, but `prowl_read` opens
 one that is asked for by name, masked like any other file. Keep real secrets out
